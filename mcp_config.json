@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "local-fallback-runner": {
+      "command": "python",
+      "args": ["./scripts/mcp_entry.py"],
+      "env": {
+        "LOCAL_FALLBACK_BASE_URL": "http://localhost:1234/v1",
+        "LOCAL_FALLBACK_API_KEY": "lm-studio",
+        "LOCAL_FALLBACK_TIMEOUT": "120"
+      }
+    }
+  }
+}

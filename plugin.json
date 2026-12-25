@@ -1,0 +1,11 @@
+{
+  "name": "local-fallback",
+  "displayName": "Local Model Fallback",
+  "version": "0.1.0",
+  "description": "Continue project work on local OpenAI-compatible models (such as LM Studio) when Antigravity cloud quota is reached, with automatic session handoff and return-to-cloud sync.",
+  "suggestedPrompts": [
+    "Check my local model server status and list loaded models",
+    "Offload this subtask to my local model to conserve cloud quota",
+    "Save a local fallback handoff snapshot for this session"
+  ]
+}

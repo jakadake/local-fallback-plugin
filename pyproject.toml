@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "antigravity-local-fallback"
+version = "0.1.0"
+description = "Cloud-to-local model fallback plugin for Google Antigravity using LM Studio / OpenAI-compatible local servers."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+sdk = ["google-antigravity"]
+
+[project.scripts]
+local-fallback = "local_fallback.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
