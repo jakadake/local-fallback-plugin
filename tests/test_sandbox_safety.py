@@ -98,6 +98,14 @@ class TestAntigravityInstallSafety(unittest.TestCase):
         self.assertLessEqual(len(prompts), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in prompts))
 
+        if "logo" in manifest:
+            logo_rel = manifest["logo"]
+            self.assertIsInstance(logo_rel, str)
+            self.assertFalse(logo_rel.startswith(("http://", "https://", "/", "\\")))
+            logo_path = PLUGIN_ROOT / logo_rel
+            self.assertIn(logo_path.suffix.lower(), {".png", ".svg", ".jpg", ".jpeg", ".webp"})
+            self.assertTrue(logo_path.is_file(), f"Missing plugin logo: {logo_path}")
+
         # Read-only check against user's existing plugins directory for name collisions.
         user_plugins = Path.home() / ".gemini" / "config" / "plugins"
         if user_plugins.is_dir():
@@ -119,8 +127,19 @@ class TestAntigravityInstallSafety(unittest.TestCase):
         mcp = json.loads((PLUGIN_ROOT / "mcp_config.json").read_text(encoding="utf-8"))
         servers = mcp["mcpServers"]
         self.assertIn("local-fallback-runner", servers)
-        entry = PLUGIN_ROOT / servers["local-fallback-runner"]["args"][0]
+        runner = servers["local-fallback-runner"]
+        raw_arg = runner["args"][0]
+        self.assertTrue(
+            raw_arg.startswith("${PLUGIN_ROOT}/"),
+            f"MCP entrypoint arg should use ${{PLUGIN_ROOT}}: {raw_arg}",
+        )
+        entry = Path(raw_arg.replace("${PLUGIN_ROOT}", str(PLUGIN_ROOT)))
         self.assertTrue(entry.is_file(), f"Missing MCP entrypoint: {entry}")
+        # Must not hardcode LOCAL_FALLBACK_BASE_URL in env so user overrides take effect.
+        runner_env = runner.get("env") or {}
+        self.assertNotIn("LOCAL_FALLBACK_BASE_URL", runner_env)
+        self.assertNotIn("LOCAL_FALLBACK_API_KEY", runner_env)
+        self.assertNotIn("LOCAL_FALLBACK_TIMEOUT", runner_env)
 
     def test_rules_and_skill_format(self) -> None:
         rules_text = (PLUGIN_ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8")
@@ -609,7 +628,7 @@ class TestAntigravityInstallSafety(unittest.TestCase):
                 check=True,
             )
 
-            # 5. Cloud Turn 3: Return summary is acknowledged; no duplicate sync!
+            # 5. Cloud Turn 3: Return summary is acknowledged and stale pending prompt was cleared on clean stop.
             pre_3 = subprocess.run(
                 [sys.executable, "./hooks/on_pre_invocation.py"],
                 cwd=str(PLUGIN_ROOT),
@@ -619,10 +638,320 @@ class TestAntigravityInstallSafety(unittest.TestCase):
                 env=env,
                 check=True,
             )
-            out_3 = json.loads(pre_3.stdout)
-            # Note: conv-a2's 429 created a fresh pending prompt; verify it is NOT a duplicate return sync.
-            if out_3:
-                self.assertNotIn("ANTI-BACKTRACKING RULE", out_3["injectSteps"][0]["systemMessage"]["systemMessage"])
+            self.assertEqual(json.loads(pre_3.stdout), {})
+
+    def test_return_sync_rolls_back_on_non_quota_error_cancel_and_stale_in_flight(self) -> None:
+        with tempfile.TemporaryDirectory() as sandbox_root:
+            plugin_data = Path(sandbox_root) / "plugin_data"
+            ws = Path(sandbox_root) / "ws"
+            ws.mkdir()
+
+            env = dict(os.environ)
+            env.pop("LOCAL_FALLBACK_DATA_DIR", None)
+            env["PLUGIN_ROOT"] = str(PLUGIN_ROOT)
+            env["PLUGIN_DATA"] = str(plugin_data)
+
+            # Save a return summary via MCP set_mode(cloud).
+            subprocess.run(
+                [sys.executable, "./scripts/mcp_entry.py"],
+                cwd=str(PLUGIN_ROOT),
+                input=json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "local_fallback_set_mode",
+                            "arguments": {"workspace_path": str(ws), "mode": "cloud", "summary": "Local work A"},
+                        },
+                    }
+                )
+                + "\n",
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+
+            # Turn 1: deliver -> USER_CANCELED -> must roll back to pending.
+            pre_1 = subprocess.run(
+                [sys.executable, "./hooks/on_pre_invocation.py"],
+                cwd=str(PLUGIN_ROOT),
+                input=json.dumps({"conversationId": "conv-cancel", "workspacePaths": [str(ws)], "invocationNum": 0}),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            self.assertIn("Local work A", json.loads(pre_1.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"])
+            subprocess.run(
+                [sys.executable, "./hooks/on_stop.py"],
+                cwd=str(PLUGIN_ROOT),
+                input=json.dumps(
+                    {
+                        "conversationId": "conv-cancel",
+                        "workspacePaths": [str(ws)],
+                        "terminationReason": "USER_CANCELED",
+                        "error": "",
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+
+            # Turn 2: re-delivered -> non-quota 503 ERROR -> must also roll back to pending.
+            pre_2 = subprocess.run(
+                [sys.executable, "./hooks/on_pre_invocation.py"],
+                cwd=str(PLUGIN_ROOT),
+                input=json.dumps({"conversationId": "conv-503", "workspacePaths": [str(ws)], "invocationNum": 0}),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            self.assertIn("Local work A", json.loads(pre_2.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"])
+            subprocess.run(
+                [sys.executable, "./hooks/on_stop.py"],
+                cwd=str(PLUGIN_ROOT),
+                input=json.dumps(
+                    {
+                        "conversationId": "conv-503",
+                        "workspacePaths": [str(ws)],
+                        "terminationReason": "ERROR",
+                        "error": "503 Service Unavailable",
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+
+            # Turn 3: delivered (in_flight), then simulate host crash before Stop by backdating inFlightAt.
+            pre_3 = subprocess.run(
+                [sys.executable, "./hooks/on_pre_invocation.py"],
+                cwd=str(PLUGIN_ROOT),
+                input=json.dumps({"conversationId": "conv-crash", "workspacePaths": [str(ws)], "invocationNum": 0}),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            self.assertIn("Local work A", json.loads(pre_3.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            return_files = list((plugin_data / "returns").glob("*.json"))
+            self.assertEqual(len(return_files), 1)
+            ret_data = json.loads(return_files[0].read_text(encoding="utf-8"))
+            self.assertEqual(ret_data["deliveryState"], "in_flight")
+            ret_data["inFlightAt"] = "2020-01-01T00:00:00Z"
+            return_files[0].write_text(json.dumps(ret_data), encoding="utf-8")
+
+            # Turn 4: stale in_flight automatically recovers and re-delivers!
+            pre_4 = subprocess.run(
+                [sys.executable, "./hooks/on_pre_invocation.py"],
+                cwd=str(PLUGIN_ROOT),
+                input=json.dumps({"conversationId": "conv-recover", "workspacePaths": [str(ws)], "invocationNum": 0}),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            self.assertIn("Local work A", json.loads(pre_4.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+    def test_cloud_sandbox_suppresses_loopback_prompt_and_status_reports_hint(self) -> None:
+        dead_port = _unused_local_port()
+        with tempfile.TemporaryDirectory() as sandbox_root:
+            plugin_data = Path(sandbox_root) / "plugin_data"
+            ws = Path(sandbox_root) / "ws"
+            ws.mkdir()
+
+            env = dict(os.environ)
+            env.pop("LOCAL_FALLBACK_DATA_DIR", None)
+            env["PLUGIN_ROOT"] = str(PLUGIN_ROOT)
+            env["PLUGIN_DATA"] = str(plugin_data)
+            env["LOCAL_FALLBACK_BASE_URL"] = f"http://127.0.0.1:{dead_port}/v1"
+            env["ANTIGRAVITY_CLOUD_SANDBOX"] = "1"
+
+            subprocess.run(
+                [sys.executable, "./hooks/on_stop.py"],
+                cwd=str(PLUGIN_ROOT),
+                input=json.dumps(
+                    {
+                        "conversationId": "conv-cs",
+                        "workspacePaths": [str(ws)],
+                        "terminationReason": "ERROR",
+                        "error": "429 RESOURCE_EXHAUSTED",
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            pre = subprocess.run(
+                [sys.executable, "./hooks/on_pre_invocation.py"],
+                cwd=str(PLUGIN_ROOT),
+                input=json.dumps({"conversationId": "conv-cs2", "workspacePaths": [str(ws)], "invocationNum": 0}),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            self.assertEqual(json.loads(pre.stdout), {})
+
+            cli_status = subprocess.run(
+                [sys.executable, "./scripts/local_fallback_cli.py", "status"],
+                cwd=str(PLUGIN_ROOT),
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(cli_status.returncode, 1)
+            payload = json.loads(cli_status.stdout)
+            self.assertIn("Cloud Sandbox", payload.get("remoteHint", ""))
+
+    def test_cli_infers_data_dir_from_handoff_and_handles_offline_cleanly(self) -> None:
+        server = HTTPServer(("127.0.0.1", 0), _FlakyOpenAIHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as sandbox_root:
+                plugin_data = Path(sandbox_root) / "plugin_data"
+                ws = Path(sandbox_root) / "ws"
+                ws.mkdir()
+
+                hook_env = dict(os.environ)
+                hook_env.pop("LOCAL_FALLBACK_DATA_DIR", None)
+                hook_env["PLUGIN_ROOT"] = str(PLUGIN_ROOT)
+                hook_env["PLUGIN_DATA"] = str(plugin_data)
+
+                subprocess.run(
+                    [sys.executable, "./hooks/on_stop.py"],
+                    cwd=str(PLUGIN_ROOT),
+                    input=json.dumps(
+                        {
+                            "conversationId": "conv-split",
+                            "workspacePaths": [str(ws)],
+                            "lastUserInput": "Test split-brain fix",
+                            "terminationReason": "ERROR",
+                            "error": "429 RESOURCE_EXHAUSTED",
+                        }
+                    ),
+                    capture_output=True,
+                    text=True,
+                    env=hook_env,
+                    check=True,
+                )
+                handoff_file = plugin_data / "handoffs" / "latest.json"
+                self.assertTrue(handoff_file.is_file())
+
+                # Run CLI WITHOUT PLUGIN_DATA or LOCAL_FALLBACK_DATA_DIR set (simulating a user terminal).
+                cli_env = dict(os.environ)
+                cli_env.pop("PLUGIN_DATA", None)
+                cli_env.pop("LOCAL_FALLBACK_DATA_DIR", None)
+                cli_env["LOCAL_FALLBACK_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+
+                cli_ok = subprocess.run(
+                    [
+                        sys.executable,
+                        "./scripts/local_fallback_cli.py",
+                        "resume",
+                        "--handoff",
+                        str(handoff_file),
+                        "--direct",
+                        "--once",
+                        "--yes",
+                        "--prompt",
+                        "verify inferred data dir",
+                    ],
+                    cwd=str(PLUGIN_ROOT),
+                    capture_output=True,
+                    text=True,
+                    env=cli_env,
+                    check=True,
+                )
+                self.assertIn("SANDBOX_OK", cli_ok.stdout)
+                # Return summary MUST land inside plugin_data/returns/ so hooks find it!
+                self.assertTrue(any((plugin_data / "returns").glob("*.json")))
+
+                # Offline server must fail cleanly without a Python traceback.
+                dead_port = _unused_local_port()
+                cli_env["LOCAL_FALLBACK_BASE_URL"] = f"http://127.0.0.1:{dead_port}/v1"
+                cli_offline = subprocess.run(
+                    [
+                        sys.executable,
+                        "./scripts/local_fallback_cli.py",
+                        "resume",
+                        "--handoff",
+                        str(handoff_file),
+                        "--direct",
+                        "--once",
+                        "--yes",
+                        "--prompt",
+                        "offline check",
+                    ],
+                    cwd=str(PLUGIN_ROOT),
+                    capture_output=True,
+                    text=True,
+                    env=cli_env,
+                )
+                self.assertEqual(cli_offline.returncode, 1)
+                self.assertIn("Local model server unavailable", cli_offline.stderr)
+                self.assertNotIn("Traceback", cli_offline.stderr)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_multi_folder_workspace_prefers_git_repo_and_reads_large_transcript_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as sandbox_root:
+            plugin_data = Path(sandbox_root) / "plugin_data"
+            non_git_ws = Path(sandbox_root) / "spec_dir"
+            git_ws = Path(sandbox_root) / "code_repo"
+            non_git_ws.mkdir()
+            git_ws.mkdir()
+            subprocess.run(["git", "init"], cwd=str(git_ws), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", "test@local"], cwd=str(git_ws), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(git_ws), capture_output=True, check=True)
+            (git_ws / "main.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "main.py"], cwd=str(git_ws), capture_output=True, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(git_ws), capture_output=True, check=True)
+
+            # Build a > 80KB transcript with nested content parts at the tail.
+            transcript = Path(sandbox_root) / "transcript.jsonl"
+            filler = json.dumps({"role": "assistant", "text": "A" * 1000}) + "\n"
+            tail_entry = json.dumps({"role": "user", "content": [{"text": "TAIL_MARKER_NESTED"}]}) + "\n"
+            transcript.write_text(filler * 90 + tail_entry, encoding="utf-8")
+
+            env = dict(os.environ)
+            env.pop("LOCAL_FALLBACK_DATA_DIR", None)
+            env["PLUGIN_ROOT"] = str(PLUGIN_ROOT)
+            env["PLUGIN_DATA"] = str(plugin_data)
+
+            subprocess.run(
+                [sys.executable, "./hooks/on_stop.py"],
+                cwd=str(PLUGIN_ROOT),
+                input=json.dumps(
+                    {
+                        "conversationId": "conv-multi",
+                        "workspacePaths": [str(non_git_ws), str(git_ws)],
+                        "transcriptPath": str(transcript),
+                        "lastUserInput": "Work on code_repo",
+                        "terminationReason": "ERROR",
+                        "error": "429 RESOURCE_EXHAUSTED",
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            latest = json.loads((plugin_data / "handoffs" / "latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(latest["primaryWorkspace"], str(git_ws))
+            self.assertTrue(latest["gitHeadAtHandoff"])
+            self.assertTrue(any("TAIL_MARKER_NESTED" in s for s in latest["recentContext"]))
 
     def test_seamless_local_mode_subtle_badge(self) -> None:
         with tempfile.TemporaryDirectory() as sandbox_root:
@@ -656,7 +985,7 @@ class TestAntigravityInstallSafety(unittest.TestCase):
                 check=True,
             )
 
-            pre = subprocess.run(
+            pre_1 = subprocess.run(
                 [sys.executable, "./hooks/on_pre_invocation.py"],
                 cwd=str(PLUGIN_ROOT),
                 input=json.dumps({"conversationId": "conv-local", "workspacePaths": [str(ws)], "invocationNum": 0}),
@@ -665,10 +994,25 @@ class TestAntigravityInstallSafety(unittest.TestCase):
                 env=env,
                 check=True,
             )
-            out = json.loads(pre.stdout)
-            sys_msg = out["injectSteps"][0]["systemMessage"]
-            self.assertIn("SEAMLESS LOCAL MODE ACTIVE", sys_msg["systemMessage"])
-            self.assertIn("Local Fallback Active", sys_msg["metadata"]["user_markdown"])
+            out_1 = json.loads(pre_1.stdout)
+            sys_msg_1 = out_1["injectSteps"][0]["systemMessage"]
+            self.assertIn("SEAMLESS LOCAL MODE ACTIVE", sys_msg_1["systemMessage"])
+            self.assertIn("Local Fallback Active", sys_msg_1["metadata"]["user_markdown"])
+
+            # Subsequent turn in the same conversation emits badge-only (empty systemMessage) to prevent context bloat.
+            pre_2 = subprocess.run(
+                [sys.executable, "./hooks/on_pre_invocation.py"],
+                cwd=str(PLUGIN_ROOT),
+                input=json.dumps({"conversationId": "conv-local", "workspacePaths": [str(ws)], "invocationNum": 0}),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            out_2 = json.loads(pre_2.stdout)
+            sys_msg_2 = out_2["injectSteps"][0]["systemMessage"]
+            self.assertEqual(sys_msg_2["systemMessage"], "")
+            self.assertIn("Local Fallback Active", sys_msg_2["metadata"]["user_markdown"])
 
 
 if __name__ == "__main__":

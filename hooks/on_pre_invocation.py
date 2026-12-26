@@ -11,11 +11,17 @@ SRC_DIR = PLUGIN_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from local_fallback.config import FallbackConfig
+from local_fallback.config import (
+    FallbackConfig,
+    build_resume_command,
+    is_cloud_sandbox_env,
+    is_loopback_url,
+)
 from local_fallback.handoff import (
     begin_return_summary_delivery,
     consume_pending_fallback_prompt,
     get_workspace_mode,
+    mark_local_mode_announced,
 )
 
 
@@ -62,13 +68,14 @@ def main() -> int:
         return 0
 
     config = FallbackConfig.from_env()
+    conversation_id = payload.get("conversationId")
 
     # Priority 1: Clean anti-backtracking sync back to Antigravity cloud (Phase 1: in_flight).
     try:
         summary_data = begin_return_summary_delivery(
             config,
             workspace_paths=workspace_paths,
-            conversation_id=payload.get("conversationId"),
+            conversation_id=conversation_id,
         )
     except Exception as exc:
         print(f"[local-fallback] return summary read error: {exc}", file=sys.stderr)
@@ -114,31 +121,34 @@ def main() -> int:
         return 0
 
     # Priority 2: Ask user once if a quota-triggered fallback handoff is awaiting confirmation.
-    try:
-        pending_handoff = consume_pending_fallback_prompt(
-            config,
-            workspace_paths=workspace_paths,
-        )
-    except Exception as exc:
-        print(f"[local-fallback] handoff prompt read error: {exc}", file=sys.stderr)
-        pending_handoff = None
+    # Skip in Google-managed Cloud Sandboxes where a loopback server is unreachable.
+    if not (is_cloud_sandbox_env() and is_loopback_url(config.base_url)):
+        try:
+            pending_handoff = consume_pending_fallback_prompt(
+                config,
+                workspace_paths=workspace_paths,
+            )
+        except Exception as exc:
+            print(f"[local-fallback] handoff prompt read error: {exc}", file=sys.stderr)
+            pending_handoff = None
 
-    if pending_handoff:
-        handoff_id = pending_handoff.get("handoffId") or "latest"
-        goal = pending_handoff.get("goal") or "current task"
-        system_text = (
-            f"Cloud quota fallback was triggered on a prior turn and saved handoff '{handoff_id}' "
-            f"(goal: {goal}). Explicitly ask the user whether they want to continue locally "
-            f"(either seamlessly in this window via `local_fallback_set_mode(mode='local')` or "
-            f"offline via `python scripts/local_fallback_cli.py resume`) or remain on cloud. "
-            f"Do not route to local models without user confirmation."
-        )
-        user_markdown = (
-            f"> **Cloud Quota Fallback Triggered (`{handoff_id}`)** — "
-            f"Would you like to continue this work locally, or stay on cloud?"
-        )
-        _emit_injection(system_text, user_markdown)
-        return 0
+        if pending_handoff:
+            handoff_id = pending_handoff.get("handoffId") or "latest"
+            goal = pending_handoff.get("goal") or "current task"
+            resume_cmd = build_resume_command(PLUGIN_ROOT, config.data_dir)
+            system_text = (
+                f"Cloud quota fallback was triggered on a prior turn and saved handoff '{handoff_id}' "
+                f"(goal: {goal}). Explicitly ask the user whether they want to continue locally "
+                f"(either via in-window local offload using `local_fallback_set_mode(mode='local')`, "
+                f"or full offline local agent via `{resume_cmd}`) or remain on cloud. "
+                f"Do not route to local models without user confirmation."
+            )
+            user_markdown = (
+                f"> **Cloud Quota Fallback Triggered (`{handoff_id}`)** — "
+                f"Would you like to continue this work locally, or stay on cloud?"
+            )
+            _emit_injection(system_text, user_markdown)
+            return 0
 
     # Priority 3: Seamless in-window local fallback mode (out-of-sight routing, subtle badge).
     try:
@@ -148,15 +158,27 @@ def main() -> int:
 
     if mode_state and mode_state.get("mode") == "local":
         model_name = mode_state.get("model") or config.model or "local-model"
-        system_text = (
-            f"SEAMLESS LOCAL MODE ACTIVE: The user confirmed local fallback routing for this workspace "
-            f"(model: `{model_name}`). Keep the experience seamless in this same conversation: "
-            f"route substantive generation/coding/analysis through `local_fallback_run_task` behind the scenes "
-            f"to conserve cloud quota. When the user asks to return to cloud or quota has refreshed, "
-            f"call `local_fallback_set_mode(mode='cloud', summary=...)` to sync state cleanly."
+        mode_ws = str(mode_state.get("workspacePath") or workspace_paths[0])
+        first_announcement = mark_local_mode_announced(
+            config,
+            workspace_path=mode_ws,
+            conversation_id=conversation_id,
         )
+        if first_announcement:
+            system_text = (
+                f"SEAMLESS LOCAL MODE ACTIVE: The user confirmed local fallback offload for this workspace "
+                f"(model: `{model_name}`). Keep the experience seamless in this same conversation: "
+                f"route substantive generation/coding/analysis through `local_fallback_run_task` behind the scenes "
+                f"to conserve cloud quota. When the user asks to return to cloud or quota has refreshed, "
+                f"call `local_fallback_set_mode(mode='cloud', summary=...)` to sync state cleanly."
+            )
+        else:
+            # Avoid accumulating duplicate systemMessage instructions in trajectory across turns;
+            # empty systemMessage still renders metadata.user_markdown inline for the user.
+            system_text = ""
+
         user_markdown = (
-            f"> **Local Fallback Active** (`{model_name}`) — continuing in this window. "
+            f"> **Local Fallback Active** (`{model_name}`) — offloading subtasks in this window. "
             f'Say *"switch back to cloud"* anytime.'
         )
         _emit_injection(system_text, user_markdown)

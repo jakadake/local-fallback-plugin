@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from local_fallback import __version__
 from local_fallback.backends import chat_completion, probe_openai_server, resolve_model
-from local_fallback.config import FallbackConfig
+from local_fallback.config import FallbackConfig, build_resume_command
 from local_fallback.handoff import (
     collect_git_status,
     get_workspace_mode,
@@ -18,6 +19,7 @@ from local_fallback.handoff import (
     set_workspace_mode,
 )
 
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent.parent
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
@@ -115,7 +117,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "local_fallback_set_mode",
         "description": (
-            "Switch a workspace between 'local' (seamless in-window local routing after user "
+            "Switch a workspace between 'local' (seamless in-window local offload after user "
             "confirmation) and 'cloud' (clean handoff back to Antigravity cloud with git diff "
             "anti-backtracking sync)."
         ),
@@ -129,7 +131,7 @@ TOOLS: list[dict[str, Any]] = [
                 "mode": {
                     "type": "string",
                     "enum": ["local", "cloud"],
-                    "description": "'local' to route prompts locally, 'cloud' to return cleanly to cloud.",
+                    "description": "'local' to offload tasks locally, 'cloud' to return cleanly to cloud.",
                 },
                 "model": {
                     "type": "string",
@@ -171,12 +173,17 @@ def _handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
 
+        raw_temp = arguments.get("temperature")
+        temperature = 0.2 if raw_temp is None else float(raw_temp)
+        raw_max_tokens = arguments.get("max_tokens")
+        max_tokens = None if raw_max_tokens is None else int(raw_max_tokens)
+
         result = chat_completion(
             config,
             messages=messages,
             model=arguments.get("model"),
-            temperature=float(arguments.get("temperature", 0.2)),
-            max_tokens=arguments.get("max_tokens"),
+            temperature=temperature,
+            max_tokens=max_tokens,
         )
         return {"content": [{"type": "text", "text": json.dumps(result, indent=2)}]}
 
@@ -202,12 +209,13 @@ def _handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             "saved": True,
             "path": str(path),
             "handoffId": payload["handoffId"],
-            "resumeCommand": "python scripts/local_fallback_cli.py resume",
+            "resumeCommand": build_resume_command(PLUGIN_ROOT, config.data_dir, handoff_path=path),
         }
         return {"content": [{"type": "text", "text": json.dumps(response, indent=2)}]}
 
     if name == "local_fallback_list_handoffs":
-        limit = max(1, min(50, int(arguments.get("limit", 5))))
+        raw_limit = arguments.get("limit")
+        limit = max(1, min(50, 5 if raw_limit is None else int(raw_limit)))
         items = list_handoffs(config, limit=limit)
         return {"content": [{"type": "text", "text": json.dumps(items, indent=2)}]}
 

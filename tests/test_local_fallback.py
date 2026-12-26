@@ -28,7 +28,15 @@ class _MockOpenAIHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/v1/models":
-            body = json.dumps({"object": "list", "data": [{"id": "qwen2.5-coder-14b"}]}).encode("utf-8")
+            body = json.dumps(
+                {
+                    "object": "list",
+                    "data": [
+                        {"id": "text-embedding-nomic-embed-text-v1.5"},
+                        {"id": "qwen2.5-coder-14b"},
+                    ],
+                }
+            ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -70,8 +78,12 @@ class TestLocalFallbackPlugin(unittest.TestCase):
     def test_quota_error_detection(self) -> None:
         self.assertTrue(is_quota_error("MAX_TOKEN_BUDGET_EXCEEDED", ""))
         self.assertTrue(is_quota_error("ERROR", "HTTP 429 RESOURCE_EXHAUSTED: quota limit"))
+        self.assertTrue(is_quota_error("ERROR", "429 Too Many Requests: quota exceeded"))
         self.assertFalse(is_quota_error("NO_TOOL_CALL", ""))
         self.assertFalse(is_quota_error("ERROR", "File not found"))
+        self.assertFalse(is_quota_error("ERROR", "OSError: Disk quota exceeded while writing file"))
+        self.assertFalse(is_quota_error("ERROR", "SyntaxError at line 429 in parser.py"))
+        self.assertFalse(is_quota_error("USER_CANCELED", "429 RESOURCE_EXHAUSTED"))
 
     def test_stop_hook_creates_handoff_on_quota_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -235,7 +247,16 @@ class TestLocalFallbackPlugin(unittest.TestCase):
                         "method": "tools/call",
                         "params": {
                             "name": "local_fallback_run_task",
-                            "arguments": {"prompt": "hello local"},
+                            "arguments": {"prompt": "hello local", "temperature": None},
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "local_fallback_save_handoff",
+                            "arguments": {"workspace_path": str(PLUGIN_ROOT), "goal": "Test resume cmd"},
                         },
                     },
                 ]
@@ -248,14 +269,53 @@ class TestLocalFallbackPlugin(unittest.TestCase):
                     check=True,
                 )
                 responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-                self.assertEqual(len(responses), 4)
+                self.assertEqual(len(responses), 5)
                 self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "local-fallback-runner")
                 self.assertEqual(len(responses[1]["result"]["tools"]), 5)
                 status_payload = json.loads(responses[2]["result"]["content"][0]["text"])
                 self.assertTrue(status_payload["reachable"])
                 run_payload = json.loads(responses[3]["result"]["content"][0]["text"])
                 self.assertEqual(run_payload["content"], "LOCAL_ECHO: hello local")
+                save_payload = json.loads(responses[4]["result"]["content"][0]["text"])
+                self.assertTrue(save_payload["saved"])
+                self.assertIn(str((PLUGIN_ROOT / "scripts" / "local_fallback_cli.py").resolve()), save_payload["resumeCommand"])
+                self.assertIn("--data-dir", save_payload["resumeCommand"])
         finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_loopback_bypasses_system_http_proxy(self) -> None:
+        server = HTTPServer(("127.0.0.1", 0), _MockOpenAIHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        prev_http = os.environ.get("HTTP_PROXY")
+        prev_https = os.environ.get("HTTPS_PROXY")
+        try:
+            # Point HTTP_PROXY at an unreachable proxy; loopback requests must bypass it.
+            os.environ["HTTP_PROXY"] = "http://127.0.0.1:1"
+            os.environ["HTTPS_PROXY"] = "http://127.0.0.1:1"
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = FallbackConfig(
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                    model=None,
+                    api_key="lm-studio",
+                    timeout_seconds=10,
+                    data_dir=Path(tmp),
+                )
+                status = probe_openai_server(cfg)
+                self.assertTrue(status["reachable"])
+                res = chat_completion(cfg, messages=[{"role": "user", "content": "proxy-bypass"}])
+                self.assertEqual(res["content"], "LOCAL_ECHO: proxy-bypass")
+        finally:
+            if prev_http is None:
+                os.environ.pop("HTTP_PROXY", None)
+            else:
+                os.environ["HTTP_PROXY"] = prev_http
+            if prev_https is None:
+                os.environ.pop("HTTPS_PROXY", None)
+            else:
+                os.environ["HTTPS_PROXY"] = prev_https
             server.shutdown()
             server.server_close()
 

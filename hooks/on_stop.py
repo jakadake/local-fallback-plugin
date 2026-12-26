@@ -13,7 +13,9 @@ if str(SRC_DIR) not in sys.path:
 
 from local_fallback.config import FallbackConfig
 from local_fallback.handoff import (
+    clear_pending_handoff,
     finalize_return_summary_delivery,
+    is_clean_stop,
     is_quota_error,
     read_transcript_tail,
     save_handoff,
@@ -42,20 +44,29 @@ def main() -> int:
 
     config = FallbackConfig.from_env()
     quota_hit = is_quota_error(termination_reason, error_text)
+    clean_completion = is_clean_stop(termination_reason) and not quota_hit
 
     # Phase 2 of two-phase return sync:
-    # - On quota error: roll back any in_flight return summary to 'pending' so it is never lost.
-    # - On clean stop: acknowledge any in_flight return summary so it is never re-injected.
+    # - On clean cloud completion: acknowledge in_flight return summaries and clear stale quota prompts.
+    # - On any error, cancel, or quota failure: roll back in_flight -> pending so local progress is never lost.
     if workspace_paths:
         try:
             finalize_return_summary_delivery(
                 config,
                 workspace_paths=workspace_paths,
                 conversation_id=conversation_id,
-                rollback=quota_hit,
+                rollback=not clean_completion,
             )
         except Exception as exc:
             print(f"[local-fallback] return sync finalize error: {exc}", file=sys.stderr)
+
+        if clean_completion:
+            for ws in workspace_paths:
+                if ws:
+                    try:
+                        clear_pending_handoff(config, ws)
+                    except Exception:
+                        pass
 
     if quota_hit:
         last_user_input = payload.get("lastUserInput") or "Continue current project task"

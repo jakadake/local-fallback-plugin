@@ -2,6 +2,9 @@
   "name": "local-fallback",
   "displayName": "Local Model Fallback",
   "version": "0.1.0",
+  "logo": "assets/logo.svg",
+  "homepage": "https://github.com/jakadake/local-fallback-plugin",
+  "repository": "https://github.com/jakadake/local-fallback-plugin",
   "description": "Continue project work on local OpenAI-compatible models (such as LM Studio) when Antigravity cloud quota is reached, with automatic session handoff and return-to-cloud sync.",
   "suggestedPrompts": [
     "Check my local model server status and list loaded models",
